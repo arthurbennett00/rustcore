@@ -1,0 +1,14 @@
+[package]
+name = "rustcore"
+version = "0.1.0"
+edition = "2018"
+description = "SIMD-friendly core with a stable C ABI"
+license = "MIT"
+
+[lib]
+name = "rustcore"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+# The C ABI surface; enabled by the Go/C consumers.
+c-abi = []
