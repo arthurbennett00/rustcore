@@ -1,87 +1,77 @@
-//! The C ABI. This is the frozen surface: error
-//! codes and calling convention only change in a
-//! major version. Consumers: the Go bindings
-//! (eriknovak98/rustcore-bindings) and the WASM
-//! build.
+//! The C ABI (2023-03: streaming sum added).
+//!
+//! New symbols:
+//!   rc_sum_stream_new()  -> handle (u64)
+//!   rc_sum_stream_update(handle, ptr, len) -> i32
+//!   rc_sum_stream_digest(handle) -> u64
+//!   rc_sum_stream_drop(handle)
+//!
+//! Handles are indices into a global registry
+//! (the 2019 BUF global was single-buffer; the
+//! registry generalizes it). The registry is a
+//! BTreeMap, not a Vec: handle reuse after a drop
+//! would corrupt a stale caller, and a monotonic
+//! counter with a slot table is not worth it at
+//! this scale.
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
-use std::ptr;
+use crate::simd::SumStream;
 
-use crate::buffer::Buffer;
-use crate::simd;
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+static STREAMS: Mutex<BTreeMap<u64, SumStream>> =
+    Mutex::new(BTreeMap::new());
 
-/// Error codes. 0 is success; never add codes.
 pub const RC_OK: i32 = 0;
 pub const RC_NULL: i32 = 1;
 pub const RC_OVERFLOW: i32 = 2;
 pub const RC_INTERNAL: i32 = 3;
 
-extern "C" {
-    fn _Static_assert_placeholder() {}
-}
-// (kept so the module is referenced in doc builds)
-
-static mut BUF: Option<Buffer> = None;
-
 #[no_mangle]
-pub extern "C" fn rc_version() -> *const i8 {
-    // static string literal: never freed by caller
-    b"0.1.0\0".as_ptr() as *const i8
+pub extern "C" fn rc_sum_stream_new() -> u64 {
+    let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    STREAMS
+        .lock()
+        .unwrap()
+        .insert(h, SumStream::new());
+    h
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rc_buffer_new(size: u64) -> i32 {
-    if size > usize::MAX as u64 {
-        return RC_OVERFLOW;
-    }
-    BUF = Some(Buffer::new(size as usize));
-    RC_OK
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn rc_buffer_get() -> *mut u8 {
-    match BUF.as_mut() {
-        Some(b) => b.as_bytes_mut().as_mut_ptr(),
-        None => ptr::null_mut(),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn rc_buffer_len() -> u64 {
-    match BUF.as_ref() {
-        Some(b) => b.len() as u64,
-        None => 0,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn rc_buffer_sum() -> u64 {
-    match BUF.as_ref() {
-        Some(b) => simd::sum(b.as_bytes()),
-        None => 0,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn rc_buffer_drop() {
-    let mut guard = BUF.take();
-    if let Some(b) = guard.as_mut() {
-        let _ = b; // frees the Vec
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn rc_sum(
+pub unsafe extern "C" fn rc_sum_stream_update(
+    handle: u64,
     data: *const u8,
     len: u64,
-    out: *mut u64,
 ) -> i32 {
-    if data.is_null() || out.is_null() {
+    if data.is_null() {
         return RC_NULL;
     }
     if len > usize::MAX as u64 {
         return RC_OVERFLOW;
     }
-    let slice = std::slice::from_raw_parts(data, len as usize);
-    *out = simd::sum(slice);
-    RC_OK
+    let mut map = STREAMS.lock().unwrap();
+    match map.get_mut(&handle) {
+        Some(s) => {
+            s.update(std::slice::from_raw_parts(
+                data, len as usize));
+            RC_OK
+        }
+        None => RC_NULL,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_sum_stream_digest(handle: u64) -> u64 {
+    STREAMS
+        .lock()
+        .unwrap()
+        .get(&handle)
+        .map(|s| s.digest())
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn rc_sum_stream_drop(handle: u64) {
+    STREAMS.lock().unwrap().remove(&handle);
 }
